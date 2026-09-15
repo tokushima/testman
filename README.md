@@ -72,6 +72,14 @@ php testman.phar --parallel 4
 | `--info`, `-i` | setup/teardown の情報を表示 |
 | `-I` | setup/teardown の詳細情報（ファイルパス付き）を表示 |
 | `-p [N]`, `--parallel [N]` | N個のワーカーで並列実行（省略時はCPUコア数） |
+| `-r [N]`, `--retry [N]` | 失敗テストを最大N回、直列で再実行して救済（毎回 fixture を再適用）。**未指定時は並列(`-p`)なら1、逐次なら0** |
+| `--seed-workers` | 並列実行前に各ワーカー環境を fixture で seed する。**`-p` 指定時は既定ON**（fixture が無ければ no-op） |
+| `--no-seed-workers` | `-p` でもワーカー seed を無効化する |
+| `--serve CMD` | テスト実行中だけワーカー毎の HTTP サーバを起動/停止する（[並列テストと HTTP サーバ管理](#並列テストと-http-サーバ管理--serve)参照） |
+| `--serve-port N` | `--serve` のベースポート。**既定は `auto`**（連続空きを自動確保）。`N` で固定、`auto` 明示も可 |
+| `--stub` | IDE 補完用スタブを標準出力へ出力 |
+| `--install [path]` | testman.phar を `/usr/local/bin/testman`（または指定パス）へインストール |
+| `--version` | バージョンを表示 |
 
 ### 終了コード
 
@@ -80,6 +88,97 @@ php testman.phar --parallel 4
 | `0` | 全テスト成功 |
 | `1` | テスト失敗またはエラー |
 | `130` | 中断（SIGINT） |
+
+## 並列テストと HTTP サーバ管理（--serve）
+
+HTTP アプリ（php built-in server で動くフレームワーク等）を対象にした機能テストを、**ワーカー毎に独立した HTTP サーバへ振り分けて並列実行**するための仕組みです。`--serve` を付けると、testman が**テスト実行中だけ**サーバ群を起動し、終了時（正常・例外・中断のいずれも）に停止します。従来 shell スクリプトで書いていたサーバの起動/停止・ポート確保・後始末を testman 側へ集約したものです。
+
+### 基本
+
+```bash
+testman -p \
+  --serve 'php -S 127.0.0.1:{port} router.php' \
+  test
+```
+
+- `--serve` の値は **php -S 等の起動コマンド雛形**です。`{port}` が実ポートに置換されます。
+- testman は **base（slot 0）＋ worker（slot 1..N）** のサーバを起動します。ポートは `base + slot`。
+- 各サーバには環境変数が注入されます。
+  - `TESTMAN_WORKER_ID` … worker のみ（slot 番号）。アプリはこれを見て DB/ストレージ/URL をワーカー毎に分離できます。
+  - `TESTMAN_DOCROOT` … testman を起動した作業ディレクトリ（`getcwd()`）。ルーターが docroot/autoload を解決する基準に使えます。
+- testman は `TESTMAN_BASE_PORT` を `putenv` し、ワーカーのテストサブプロセスへ引き継ぎます。アプリ側はこれを唯一のソースに「自分のワーカー用ポート = base + worker_id」を算出できます。
+
+### ポート（--serve-port）
+
+| 指定 | 挙動 |
+|---|---|
+| 未指定（既定） | `auto`。`base+0..base+N` が**連続で空いている**ブロックを自動確保 |
+| `--serve-port auto` | 同上（明示） |
+| `--serve-port N` | `N` を base に固定（既存サーバがあれば base のみ再利用） |
+| （環境変数）`TESTMAN_BASE_PORT` | 未指定時にこの値を base に固定 |
+
+ワーカーのアクセス先が `base + worker_id` と連続前提のため、auto は**連続ブロック**を探します（バラバラの空きポートは使いません）。
+
+### 起動待ち（readiness）
+
+`php -S` は proc 起動直後まだ listen していない一瞬があり、そこへリクエストすると connection refused になります。testman は各サーバの起動（**各ポートへ TCP 接続できること**）を待ってからテストを開始します。パス設定は不要で、`php -S` は bind した時点で処理可能なため TCP 接続確認で十分です（既定タイムアウト 15 秒）。
+
+### 孤児掃除と後始末
+
+- 起動前に、**同じ `--serve` 雛形に一致するプロセス**が対象ポートを占有していれば停止します（中断した前回実行の孤児対策）。雛形一致のみを kill するため、無関係な別サービスは触りません。
+- 実行終了時、testman が起動したサーバは `finally` ＋ `register_shutdown_function` ＋ シグナルで確実に停止します（`php -S` のワーカー子プロセスもポート単位で掃除）。
+
+### ルーターファイルについて
+
+`php -S` は**ルーターをファイルパスで受け取る**仕様のため、ルーター用の PHP ファイルが1つ必要です（コード直渡し不可）。このファイルはプロジェクト直下でも、フレームワークが `vendor/` 等に同梱するものでも構いません。`{port}` 置換・`TESTMAN_WORKER_ID`/`TESTMAN_DOCROOT` の env 注入は testman が行うため、ルーターはそれらを読んで docroot/ポートを解決します。
+
+### 設定ファイルで CLI を省く（`testman -p` だけで実行）
+
+`--serve` / `--serve-port` は CLI 未指定時、`testman.settings.php`（`Conf`）の対応キーから補完されます。優先順は **CLI 指定 > `Conf` > 既定（auto 等）**。設定に書いておけば、コマンドは `testman -p` だけで済みます。
+
+```php
+<?php
+// test/testman.settings.php
+\testman\Conf::set([
+    'serve'        => 'PHP_CLI_SERVER_WORKERS=2 php -S 127.0.0.1:{port} router.php',
+    // 'serve_port'   => 'auto', // 任意（既定 auto。数値で固定も可）
+]);
+```
+
+フレームワークが設定を供給してもよく、その場合はプロジェクトに一切書かずに `testman -p` だけで並列機能テストが走ります（例: ebi は `\ebi\Dt::testman_config()` が `serve` を返すため、`testman.settings.php` でそれをマージするだけで有効）。
+
+設定で `serve` が有効なとき、一時的に無効化したい場合は `--no-serve` を付けます。
+
+### 並列時の既定値（すべて上書き可能）
+
+`-p` を付けたときの既定は次の通りで、明示指定で上書きできます。
+
+| 項目 | 既定（`-p` 時） | 上書き |
+|---|---|---|
+| ポート | `auto`（連続空きを確保） | `--serve-port N` / `TESTMAN_BASE_PORT` |
+| 起動待ち | TCP 接続待ち | （固定） |
+| ワーカー seed | ON | `--no-seed-workers` |
+| retry | 1（負荷 flaky を直列再実行で救済） | `--retry 0` / `--retry N` |
+
+retry で回復したテストがあると、サマリ前に `Rescued N flaky test(s) on retry` が表示され、慢性的な flaky に気づけます。
+
+### 例（ebi フレームワークの場合）
+
+ebi は `\ebi\Dt::testman_config()` が `serve`（同梱ルーターでの php -S 起動）を返すため、`testman.settings.php` でそれをマージしていれば **CLI は `testman -p` だけ**で済みます。
+
+```php
+<?php
+// test/testman.settings.php
+\testman\Conf::set(\ebi\Dt::testman_config());
+```
+
+```bash
+testman -p        # serve/port/seed/retry はすべて既定＋設定由来
+```
+
+- ルーターは ebi 同梱の `resources/test_router.php`（絶対パス）を利用。`TESTMAN_DOCROOT` から docroot/autoload を解決します。
+- `PHP_CLI_SERVER_WORKERS=2`（自己ネスト HTTP のデッドロック回避）も ebi 側の既定に含まれます。
+- 明示指定したい場合は `--serve` / `--serve-port` で上書きできます。
 
 ## テストの書き方
 
@@ -608,6 +707,8 @@ Results:
 | `image_pdf_converter` | `callable` | カスタムPDF→画像変換関数 `function($file, $page): string` |
 | `image_pdf_dpi` | `int` | PDF変換時のDPI（デフォルト: `72`） |
 | `resources_dir` | `string` | リソースディレクトリの明示指定（並列実行用） |
+| `serve` | `string` | `--serve` 未指定時に使う php -S 等の起動コマンド雛形（`{port}` 置換）。[並列テストと HTTP サーバ管理](#並列テストと-http-サーバ管理--serve)参照 |
+| `serve_port` | `int`\|`string` | `--serve-port` 未指定時のベースポート。`'auto'` で連続空きを自動確保 |
 
 ## 動作要件
 

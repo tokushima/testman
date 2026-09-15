@@ -22,6 +22,10 @@ class Runner{
 	private static array $vars = [];
 	private static bool $interrupted = false;
 
+	// --serve で testman が起動した HTTP サーバ群 [['proc'=>resource,'port'=>int,'cmd'=>string], ..]
+	private static array $servers = [];
+	private static bool $servers_shutdown_registered = false;
+
 	/**
 	 * 現在実行しているテスト
 	 */
@@ -84,7 +88,7 @@ class Runner{
 	 * @param string $testdir テストディレクトリ
 	 * @param int|bool $parallel 並列数（false=逐次, true=自動, int=指定数）
 	 */
-	public static function start(string $testdir, $parallel = false, int $retry = 0, bool $seed_workers = false): array{
+	public static function start(string $testdir, $parallel = false, int $retry = 0, bool $seed_workers = false, ?array $serve = null): array{
 		if(self::$start){
 			return self::$resultset;
 		}
@@ -175,11 +179,19 @@ class Runner{
 			// ターミナルのエコーを無効化（キー入力表示を防ぐ）
 			self::disable_terminal_echo();
 
-			// 並列実行
-			if($parallel !== false && $testcnt > 1 && function_exists('pcntl_fork')){
-				$workers = ($parallel === true) ? self::get_cpu_cores() : max(1, (int)$parallel);
-				$workers = min($workers, $testcnt);
+			$is_parallel = ($parallel !== false && $testcnt > 1 && function_exists('pcntl_fork'));
+			$workers = $is_parallel ? min((($parallel === true) ? self::get_cpu_cores() : max(1, (int)$parallel)), $testcnt) : 0;
 
+			// --serve: worker 毎 HTTP サーバを testman が起動する。seed / 本実行より前に立て、
+			// teardown は下の finally（＋shutdown/シグナル）で必ず行う。settings(Conf) ロード後に
+			// 実効値を解決するため、ここで CLI > Conf > 既定 を確定する。
+			$serve = self::resolve_serve($serve);
+			if($serve !== null){
+				self::start_servers($serve, $workers);
+			}
+
+			// 並列実行
+			if($is_parallel){
 				// --seed-workers: 並列実行の前に worker スロット毎の環境を fixture で用意する
 				if($seed_workers){
 					self::seed_workers($workers);
@@ -216,6 +228,9 @@ class Runner{
 		}catch(\Throwable $e){
 			self::restore_terminal_echo();
 			\testman\Std::println_danger(PHP_EOL.PHP_EOL.'Failure:'.PHP_EOL.PHP_EOL.$e->getMessage().PHP_EOL.$e->getTraceAsString());
+		}finally{
+			// --serve で立てたサーバは必ず落とす（正常終了・例外・中断いずれも）
+			self::stop_servers();
 		}
 		return self::$resultset;
 	}
@@ -232,6 +247,246 @@ class Runner{
 		// macOS
 		$cores = (int)shell_exec('sysctl -n hw.ncpu 2>/dev/null');
 		return $cores > 0 ? $cores : 4;
+	}
+
+	/**
+	 * --serve の実効設定を解決する。優先順は「CLI 指定 > settings(Conf) > 既定」。
+	 * settings.php ロード後に呼ぶこと（Conf を参照するため）。
+	 *   cmd  : CLI --serve、無ければ Conf 'serve'。未設定なら serve 無効（null 返し）。
+	 *   port : CLI --serve-port、無ければ Conf 'serve_port'、無ければ env TESTMAN_BASE_PORT、無ければ 'auto'。
+	 * --no-serve（disabled）指定時は設定に関わらず無効。起動待ちは TCP 接続確認で行う。
+	 */
+	private static function resolve_serve(?array $cli): ?array{
+		$cli = $cli ?? [];
+		if(!empty($cli['disabled'])){
+			return null;
+		}
+		$cmd = $cli['cmd'] ?? null;
+		if($cmd === null){
+			$cmd = \testman\Conf::get('serve');
+		}
+		if(!is_string($cmd) || $cmd === ''){
+			return null;
+		}
+
+		$port = $cli['port'] ?? null;
+		if($port === null){
+			$conf_port = \testman\Conf::get('serve_port');
+			if($conf_port !== null){
+				$port = (is_string($conf_port) && strtolower($conf_port) === 'auto') ? 'auto' : (int)$conf_port;
+			}else{
+				$env_base = getenv('TESTMAN_BASE_PORT');
+				$port = ($env_base !== false && $env_base !== '') ? (int)$env_base : 'auto';
+			}
+		}
+
+		return [
+			'cmd'  => $cmd,
+			'port' => $port,
+			'cwd'  => $cli['cwd'] ?? getcwd(),
+		];
+	}
+
+	/**
+	 * --serve: worker 毎の HTTP サーバ(php -S 等)を起動する。
+	 *
+	 * slot 0        = base サーバ（TESTMAN_WORKER_ID なし。--retry の直列再実行が使う）
+	 * slot 1..N     = worker サーバ（TESTMAN_WORKER_ID=slot / ポート base+slot）
+	 *
+	 * $serve = ['cmd'=>雛形, 'port'=>base_port|'auto', 'cwd'=>起動dir]。
+	 * 雛形中の {port} を実ポートへ置換し、TESTMAN_DOCROOT/TESTMAN_WORKER_ID を env 注入する。
+	 * ebi の worker URL 計算に合わせて TESTMAN_BASE_PORT も putenv する。
+	 * 起動待ちは各ポートへの TCP 接続確認で行う。
+	 */
+	private static function start_servers(array $serve, int $workers): void{
+		$cmd_tpl = (string)($serve['cmd'] ?? '');
+		if($cmd_tpl === ''){
+			return;
+		}
+		$port_cfg = $serve['port'] ?? 8888;
+		$cwd = $serve['cwd'] ?? getcwd();
+
+		// slot 0=base, 1..N=worker。worker=0（逐次）のときは base のみ。
+		$slots = ($workers > 0) ? range(0, $workers) : [0];
+		$count = count($slots);
+
+		// base ポート: 'auto' なら連続した空きブロックを確保、数値ならそれを固定使用
+		$is_auto = ($port_cfg === 'auto');
+		$base_port = $is_auto ? self::find_free_base_port($count) : (int)$port_cfg;
+
+		// worker サブプロセス(run_parallel)や ebi が同じ base を見るよう env に固定する
+		putenv('TESTMAN_BASE_PORT='.$base_port);
+
+		// 強制終了(fatal 等)でも取りこぼさないよう shutdown でも teardown する
+		if(!self::$servers_shutdown_registered){
+			register_shutdown_function([self::class, 'stop_servers']);
+			self::$servers_shutdown_registered = true;
+		}
+
+		$sig = self::serve_signature($cmd_tpl);
+
+		foreach($slots as $slot){
+			$port = $base_port + $slot;
+
+			// 中断した前 run の孤児(この雛形のプロセス)がポートを掴んでいたら掃除する。
+			// 雛形一致のみを kill するので他サービス(別ポートの無関係プロセス)は触らない。
+			self::free_serve_port($port, $sig);
+
+			// base は既存が上がっていれば再利用する（auto は必ず新規なので対象外）
+			if($slot === 0 && !$is_auto && self::tcp_open($port)){
+				\testman\Std::println(sprintf('  base server :%d … existing server reused', $port), self::ANSI_CYAN);
+				continue;
+			}
+
+			$env = getenv(); // 現在の環境を継承（proc_open は $env 指定時は完全置換のため）
+			$env['TESTMAN_DOCROOT'] = $cwd;
+			if($slot > 0){
+				$env['TESTMAN_WORKER_ID'] = (string)$slot;
+			}else{
+				unset($env['TESTMAN_WORKER_ID']); // base に worker id を残さない
+			}
+
+			$cmd = str_replace('{port}', (string)$port, $cmd_tpl);
+			$proc = @proc_open(
+				$cmd,
+				[0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a']],
+				$pipes,
+				$cwd,
+				$env
+			);
+			if(is_resource($proc)){
+				self::$servers[] = ['proc' => $proc, 'port' => $port, 'cmd' => $sig];
+			}else{
+				\testman\Std::println_warning(sprintf('  failed to start server on :%d', $port));
+			}
+		}
+
+		// 起動待ち: 各ポートへ TCP 接続できるまで待つ（php -S の bind レース対策）。
+		foreach(self::$servers as $s){
+			self::wait_tcp($s['port']);
+		}
+		\testman\Std::println(sprintf('  started %d server(s) (base :%d)', count(self::$servers), $base_port), self::ANSI_CYAN);
+	}
+
+	/**
+	 * --serve で起動したサーバを停止する（冪等）。
+	 * proc_terminate では php -S の worker 子が残ることがあるため、ポート＋雛形一致でも掃除する。
+	 */
+	public static function stop_servers(): void{
+		if(empty(self::$servers)){
+			return;
+		}
+		$servers = self::$servers;
+		self::$servers = []; // 再入・二重実行を防ぐ
+		foreach($servers as $s){
+			if(is_resource($s['proc'])){
+				@proc_terminate($s['proc']);
+				@proc_close($s['proc']);
+			}
+		}
+		foreach($servers as $s){
+			self::free_serve_port((int)$s['port'], (string)$s['cmd']);
+		}
+	}
+
+	/**
+	 * 雛形から「ポートに依存しない一致判定用シグネチャ」を作る。
+	 * {port} 以降(通常は router スクリプトのパス)を使い、無ければ雛形全体。
+	 */
+	private static function serve_signature(string $cmd_tpl): string{
+		$pos = strpos($cmd_tpl, '{port}');
+		$sig = ($pos !== false) ? substr($cmd_tpl, $pos + 6) : $cmd_tpl;
+		// ps 出力ではシェルが引用符を除去するため、一致判定用に引用符を落とす
+		// （雛形が escapeshellarg 済みパスを含む場合に ps とマッチしなくなるのを防ぐ）
+		$sig = str_replace(['"', "'"], '', $sig);
+		return trim($sig);
+	}
+
+	/**
+	 * 指定ポートを掴む「シグネチャ一致プロセス」だけを停止する。
+	 * lsof/ps/kill が無い環境では何もしない（起動できていれば通常存在する）。
+	 */
+	private static function free_serve_port(int $port, string $sig): void{
+		if($sig === ''){
+			return;
+		}
+		$pids = trim((string)@shell_exec(sprintf('lsof -ti tcp:%d 2>/dev/null', $port)));
+		if($pids === ''){
+			return;
+		}
+		foreach(preg_split('/\s+/', $pids) as $pid){
+			$pid = (int)$pid;
+			if($pid <= 0){
+				continue;
+			}
+			$cmdline = (string)@shell_exec(sprintf('ps -o command= -p %d 2>/dev/null', $pid));
+			if(strpos($cmdline, $sig) !== false){
+				@shell_exec(sprintf('kill %d 2>/dev/null', $pid));
+			}
+		}
+	}
+
+	/**
+	 * ポートへ TCP 接続できるか（listen 開始していれば true）。
+	 * testman は set_error_handler で警告も例外化するため、接続拒否(想定内)を握りつぶす。
+	 */
+	private static function tcp_open(int $port, float $timeout = 0.5): bool{
+		try{
+			$c = @stream_socket_client('tcp://127.0.0.1:'.$port, $errno, $errstr, $timeout);
+		}catch(\Throwable $e){
+			$c = false;
+		}
+		if($c !== false){
+			fclose($c);
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * ポートへ TCP 接続できるまで待つ（既定 15 秒。中断されたら即抜ける）。
+	 * php -S が listen 開始したことを確認する readiness 判定（bind レース対策）。
+	 */
+	private static function wait_tcp(int $port, int $timeout_sec = 15): void{
+		$deadline = microtime(true) + $timeout_sec;
+		while(microtime(true) < $deadline){
+			if(self::$interrupted || self::tcp_open($port)){
+				return;
+			}
+			usleep(50000); // 50ms
+		}
+	}
+
+	/**
+	 * --serve-port auto: base+0..base+(count-1) が全て bind 可能な連続ブロックの base を探す。
+	 * worker のアクセス先が base+worker_id で連続前提のため、バラバラの空きではなく連続ブロックが要る。
+	 * 全ポートを同時に掴んで空きを確認してから解放する（瞬間的な空き確認）。見つからなければ start を返す。
+	 */
+	private static function find_free_base_port(int $count, int $start = 8888, int $end = 9800): int{
+		for($base = $start; $base + $count - 1 <= $end; $base++){
+			$socks = [];
+			$ok = true;
+			for($i = 0; $i < $count; $i++){
+				// testman の error handler が警告を例外化するため try/catch で握る
+				try{
+					$s = @stream_socket_server('tcp://127.0.0.1:'.($base + $i), $errno, $errstr);
+				}catch(\Throwable $e){
+					$s = false;
+				}
+				if($s === false){
+					$ok = false;
+					break;
+				}
+				$socks[] = $s;
+			}
+			foreach($socks as $s){
+				@fclose($s);
+			}
+			if($ok){
+				return $base;
+			}
+		}
+		return $start; // フォールバック（衝突時は起動待ち(TCP)のタイムアウトで顕在化）
 	}
 
 	/**
@@ -287,6 +542,14 @@ class Runner{
 	private static function retry_failed(int $retry): void{
 		$fixture = \testman\Conf::find_settings_path('fixture.php');
 
+		// retry 開始時点で落ちていたテスト（＝救済対象）を記録し、後で結果を可視化する
+		$initial_failed = [];
+		foreach(self::$resultset as $name => $info){
+			if(($info[0] ?? 1) !== 1){
+				$initial_failed[$name] = true;
+			}
+		}
+
 		for($round = 1; $round <= $retry; $round++){
 			$targets = [];
 			foreach(self::$resultset as $name => $info){
@@ -311,6 +574,25 @@ class Runner{
 					ob_end_clean();
 				}
 				self::exec($path); // resultset[short_name] を上書き更新
+			}
+		}
+
+		// 救済結果を可視化（慢性 flaky の増加に気づけるように。緑に埋もれさせない）
+		if(!empty($initial_failed)){
+			$rescued = $still = 0;
+			foreach(array_keys($initial_failed) as $name){
+				if((self::$resultset[$name][0] ?? 0) === 1){
+					$rescued++;
+				}else{
+					$still++;
+				}
+			}
+			if($rescued > 0){
+				\testman\Std::println_info(sprintf(
+					'Rescued %d flaky test(s) on retry%s',
+					$rescued,
+					$still > 0 ? sprintf(' (%d still failing)', $still) : ''
+				));
 			}
 		}
 	}

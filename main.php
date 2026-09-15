@@ -144,7 +144,7 @@ if(sizeof($debug) > 1 || (isset($debug[0]['file']) && substr($debug[0]['file'], 
 \testman\Args::init();
 
 // 未知のオプションチェック
-$unknown = \testman\Args::unknown_opts(['stub', 'install', 'help', 'list', 'l', 'info', 'i', 'I', 'parallel', 'p', 'retry', 'r', 'seed-workers', 'version']);
+$unknown = \testman\Args::unknown_opts(['stub', 'install', 'help', 'list', 'l', 'info', 'i', 'I', 'parallel', 'p', 'retry', 'r', 'seed-workers', 'no-seed-workers', 'serve', 'serve-port', 'no-serve', 'version']);
 if(!empty($unknown)){
 	fwrite(STDERR, 'Unknown option: --'.implode(', --', $unknown).PHP_EOL);
 	fwrite(STDERR, 'Run with --help for usage information'.PHP_EOL);
@@ -225,7 +225,15 @@ if(\testman\Args::opt('help')){
 	\testman\Std::println('  --info            Info setup[s]');
 	\testman\Std::println('  -p, --parallel N  Run tests in parallel (N workers, default: CPU cores)');
 	\testman\Std::println('  -r, --retry N     Re-run failed tests up to N times (serial, fixture re-applied)');
-	\testman\Std::println('  --seed-workers    Before a parallel run, seed each worker env by running the fixture per slot');
+	\testman\Std::println('  --seed-workers    Seed each worker env by running the fixture per slot (default ON with -p)');
+	\testman\Std::println('  --no-seed-workers Disable per-worker seeding even under -p');
+	\testman\Std::println('  --serve CMD       Bring up per-worker HTTP servers for the run. CMD is a php -S template;');
+	\testman\Std::println('                    {port} is substituted, TESTMAN_WORKER_ID / TESTMAN_DOCROOT are injected.');
+	\testman\Std::println('                    base(:port) + worker(:port+slot) are started and torn down automatically.');
+	\testman\Std::println('                    Falls back to Conf "serve" in testman.settings.php when omitted');
+	\testman\Std::println('  --serve-port N    Base port for --serve. worker = base+slot. Default: auto (Conf "serve_port" / TESTMAN_BASE_PORT)');
+	\testman\Std::println('                    "auto" (default) auto-picks a free contiguous block (base+0..base+N); N pins it');
+	\testman\Std::println('  --no-serve        Disable --serve even if configured in testman.settings.php');
 	\testman\Std::println('  --stub      Dump IDE stubs to stdout');
 	\testman\Std::println('  --install [path]  Install to /usr/local/bin/testman (or specified path)');
 	\testman\Std::println('  --version         Show version');
@@ -245,16 +253,42 @@ if(\testman\Args::opt('help')){
 			$parallel = \testman\Args::opt('p', false);
 		}
 		// リトライ回数オプション（失敗テストの再実行）
-		$retry = \testman\Args::opt('retry', false);
-		if($retry === false){
-			$retry = \testman\Args::opt('r', false);
+		$retry_opt = \testman\Args::opt('retry', false);
+		if($retry_opt === false){
+			$retry_opt = \testman\Args::opt('r', false);
 		}
-		$retry = ($retry === false || $retry === true) ? ($retry === true ? 1 : 0) : max(0, (int)$retry);
+		if($retry_opt === false){
+			// 未指定: 並列時のみ既定1（負荷 flaky を直列再実行で救済）。逐次は0（失敗は決定的なので無駄）。
+			$retry = ($parallel !== false) ? 1 : 0;
+		}else{
+			$retry = ($retry_opt === true) ? 1 : max(0, (int)$retry_opt);
+		}
 
-		// 並列前の worker 環境 seed オプション
-		$seed_workers = \testman\Args::has_opt('seed-workers');
+		// 並列前の worker 環境 seed。未指定なら並列時は既定ON（worker DB を fixture で用意）。
+		// per-worker seeding が不要なら --no-seed-workers で明示オフ。fixture が無ければ内部で no-op。
+		if(\testman\Args::has_opt('no-seed-workers')){
+			$seed_workers = false;
+		}else if(\testman\Args::has_opt('seed-workers')){
+			$seed_workers = true;
+		}else{
+			$seed_workers = ($parallel !== false);
+		}
 
-		$results = \testman\Runner::start($testdir, $parallel, $retry, $seed_workers);
+		// --serve: CLI 指定だけを集約する（未指定は null）。cmd/port の実効値は
+		// Runner が settings(Conf) ロード後に「CLI > Conf > 既定(auto/env)」の順で解決する。
+		// これにより testman.settings.php に serve を書けば `testman -p` だけで起動できる。
+		// 起動待ちは testman が TCP 接続確認で行う（待機先パスの指定は不要）。
+		$serve_cmd = \testman\Args::opt('serve', false);
+		$serve_port_opt = \testman\Args::opt('serve-port', false);
+		$serve = [
+			'cmd'      => is_string($serve_cmd) ? $serve_cmd : null,
+			'port'     => ($serve_port_opt === false) ? null
+				: ((is_string($serve_port_opt) && strtolower($serve_port_opt) === 'auto') ? 'auto' : (int)$serve_port_opt),
+			'cwd'      => getcwd(),
+			'disabled' => \testman\Args::has_opt('no-serve'),
+		];
+
+		$results = \testman\Runner::start($testdir, $parallel, $retry, $seed_workers, $serve);
 
 		// 中断された場合は終了コード130（SIGINT）
 		if(\testman\Runner::is_interrupted()){
