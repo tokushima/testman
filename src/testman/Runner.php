@@ -22,8 +22,11 @@ class Runner{
 	private static array $vars = [];
 	private static bool $interrupted = false;
 
-	// --serve で testman が起動した HTTP サーバ群 [['proc'=>resource,'port'=>int,'cmd'=>string], ..]
+	// --serve で testman が起動した HTTP サーバ群 [['proc'=>resource,'pid'=>int,'port'=>int,'cmd'=>string], ..]
 	private static array $servers = [];
+
+	// 起動したサーバを記録する台帳ファイル。中断で残った「自分の」サーバを次回だけが掃除できるようにする。
+	private static string $serve_ledger = '';
 	private static bool $servers_shutdown_registered = false;
 
 	// 実行に使用した worker slot 数(0 = 逐次実行)。teardown フックへ渡す。
@@ -360,11 +363,11 @@ class Runner{
 		$cwd = $serve['cwd'] ?? getcwd();
 
 		$sig = self::serve_signature($cmd_tpl);
+		self::$serve_ledger = self::serve_ledger_path($sig, $cwd);
 
-		// 前回の中断で残った孤児サーバ(この router の php -S)を、ポートに関係なくまとめて掃除する。
+		// 前回の中断で残った孤児サーバ(台帳に記録された、自分が立てた php -S)を掃除する。
 		// ポート選定(find_free_base_port)より前に行い、生きた孤児が空きポート判定を歪めるのを防ぐ。
-		// testman は同時実行しない前提のため、sig 一致プロセスを落として「別ポートの孤児」「base の
-		// 誤再利用」「retry 中の接続不能」の温床を根から断つ。
+		// 対象は台帳の pid/port だけなので、手動で立てたサーバ(cmdman ebi.Dt::serve 等)は残る。
 		self::kill_orphan_servers($sig);
 
 		// slot 0=base, 1..N=worker。worker=0（逐次）のときは base のみ。
@@ -422,7 +425,9 @@ class Runner{
 				$env
 			);
 			if(is_resource($proc)){
-				self::$servers[] = ['proc' => $proc, 'port' => $port, 'cmd' => $sig];
+				$status = @proc_get_status($proc);
+				self::$servers[] = ['proc' => $proc, 'pid' => (int)($status['pid'] ?? 0), 'port' => $port, 'cmd' => $sig];
+				self::write_serve_ledger($sig);
 			}else{
 				\testman\Std::println_warning(sprintf('  failed to start server on :%d', $port));
 			}
@@ -454,6 +459,8 @@ class Runner{
 		foreach($servers as $s){
 			self::free_serve_port((int)$s['port'], (string)$s['cmd']);
 		}
+		// 全て落としたので、次回が掃除すべき孤児は無い
+		self::clear_serve_ledger();
 	}
 
 	/**
@@ -470,29 +477,81 @@ class Runner{
 	}
 
 	/**
-	 * この serve シグネチャ(router パス)に一致する孤児サーバ(前回中断の php -S 等)を、
-	 * ポートに関係なく全て停止する。testman は同時実行しない前提。
+	 * 外部コマンドを実行する。
+	 * testman は警告も例外化する error handler を張っており `@` が効かないため、ここで受け止める。
+	 * 掃除処理の途中で ErrorException が飛ぶと、サーバを残したまま終了してしまう。
+	 */
+	private static function sh(string $cmd): string{
+		try{
+			return (string)@shell_exec($cmd);
+		}catch(\Throwable $e){
+			return ''; // ps/lsof/kill が無い・実行できない環境では何もしない
+		}
+	}
+
+	/**
+	 * 起動したサーバを記録する台帳のパス。sig(router パス) + cwd 毎に分ける。
+	 */
+	private static function serve_ledger_path(string $sig, string $cwd): string{
+		return sys_get_temp_dir().'/testman-serve-'.md5($sig.'|'.$cwd).'.json';
+	}
+
+	/**
+	 * 現在起動しているサーバの pid/port を台帳へ書き出す。
+	 * 中断(SIGKILL 含む)されても次回が「自分が立てたサーバ」だけを特定できるようにするため、
+	 * 起動の度に更新する。
+	 */
+	private static function write_serve_ledger(string $sig): void{
+		if(self::$serve_ledger === ''){
+			return;
+		}
+		$servers = [];
+		foreach(self::$servers as $s){
+			if(!empty($s['pid'])){
+				$servers[] = ['pid' => (int)$s['pid'], 'port' => (int)$s['port']];
+			}
+		}
+		@file_put_contents(self::$serve_ledger, json_encode(['sig' => $sig, 'servers' => $servers]));
+	}
+
+	/**
+	 * 台帳を削除する（全て停止し終えた後）。
+	 */
+	private static function clear_serve_ledger(): void{
+		if(self::$serve_ledger !== '' && is_file(self::$serve_ledger)){
+			@unlink(self::$serve_ledger);
+		}
+	}
+
+	/**
+	 * 前回の中断で残った「testman 自身が起動したサーバ」だけを停止する。
+	 *
+	 * 台帳に記録した pid/port だけを対象にするため、手動で立てたサーバ
+	 * (例: ebi の cmdman ebi.Dt::serve start)には触れない。
+	 * pid 再利用で無関係なプロセスを落とさないよう、コマンドラインの sig 一致も確認する。
 	 * ps/kill が無い環境では何もしない。
 	 */
 	private static function kill_orphan_servers(string $sig): void{
-		if($sig === ''){
+		if($sig === '' || self::$serve_ledger === '' || !is_file(self::$serve_ledger)){
 			return;
 		}
-		$out = (string)@shell_exec('ps -ax -o pid=,command= 2>/dev/null');
-		if($out === ''){
-			return;
-		}
+		$ledger = json_decode((string)@file_get_contents(self::$serve_ledger), true);
 		$self = getmypid();
-		foreach(preg_split('/\R/', $out) as $line){
-			$line = trim($line);
-			if($line === '' || strpos($line, $sig) === false){
-				continue;
-			}
-			$pid = (int)strtok($line, " \t");
-			if($pid > 0 && $pid !== $self){
-				@shell_exec(sprintf('kill %d 2>/dev/null', $pid));
+
+		if(is_array($ledger) && ($ledger['sig'] ?? '') === $sig){
+			foreach((array)($ledger['servers'] ?? []) as $s){
+				$pid = (int)($s['pid'] ?? 0);
+
+				if($pid > 0 && $pid !== $self && strpos(self::sh(sprintf('ps -o command= -p %d 2>/dev/null', $pid)), $sig) !== false){
+					self::sh(sprintf('kill %d 2>/dev/null', $pid));
+				}
+				// master を落としても worker(php -S の子)がポートを掴んだまま残ることがある
+				if(($port = (int)($s['port'] ?? 0)) > 0){
+					self::free_serve_port($port, $sig);
+				}
 			}
 		}
+		self::clear_serve_ledger();
 	}
 
 	/**
@@ -503,7 +562,7 @@ class Runner{
 		if($sig === ''){
 			return;
 		}
-		$pids = trim((string)@shell_exec(sprintf('lsof -ti tcp:%d 2>/dev/null', $port)));
+		$pids = trim(self::sh(sprintf('lsof -ti tcp:%d 2>/dev/null', $port)));
 		if($pids === ''){
 			return;
 		}
@@ -512,9 +571,9 @@ class Runner{
 			if($pid <= 0){
 				continue;
 			}
-			$cmdline = (string)@shell_exec(sprintf('ps -o command= -p %d 2>/dev/null', $pid));
+			$cmdline = self::sh(sprintf('ps -o command= -p %d 2>/dev/null', $pid));
 			if(strpos($cmdline, $sig) !== false){
-				@shell_exec(sprintf('kill %d 2>/dev/null', $pid));
+				self::sh(sprintf('kill %d 2>/dev/null', $pid));
 			}
 		}
 	}
@@ -656,7 +715,9 @@ class Runner{
 			$env
 		);
 		if(is_resource($proc)){
-			self::$servers[] = ['proc' => $proc, 'port' => $port, 'cmd' => $sig];
+			$status = @proc_get_status($proc);
+			self::$servers[] = ['proc' => $proc, 'pid' => (int)($status['pid'] ?? 0), 'port' => $port, 'cmd' => $sig];
+			self::write_serve_ledger($sig);
 			self::wait_tcp($port);
 		}
 		if(!self::tcp_open($port)){
