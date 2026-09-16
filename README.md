@@ -149,6 +149,26 @@ testman -p \
 
 設定で `serve` が有効なとき、一時的に無効化したい場合は `--no-serve` を付けます。
 
+### 実行終了フック（teardown）
+
+`Conf` の `teardown` に callable（またはその配列）を設定すると、**実行の最後に親プロセスで一度だけ**呼ばれます。`--serve` のサーバ停止後、`--retry` も終わった時点で、正常終了・例外・中断のいずれでも実行されます。
+
+ワーカーの slot ID はテスト1件ごとに回収・再利用されるため、「この slot の全テストが終わった」という単位のイベントは存在しません。代わりに**使用した slot 数**を受け取り、`TESTMAN_WORKER_ID` で名前分けしたワーカー毎の資源（SQLite ファイル、作業ディレクトリ等）をまとめて片付けられます。
+
+```php
+\testman\Conf::set([
+    'teardown' => function(array $info){
+        // $info = ['workers'=>int, 'interrupted'=>bool, 'cwd'=>string]
+        // workers は使用した slot 数（0 = 逐次実行）
+        for($i = 1; $i <= $info['workers']; $i++){
+            @unlink($info['cwd'].'/data_w'.$i.'.sqlite3');
+        }
+    },
+]);
+```
+
+teardown 内で例外が発生してもテスト結果は壊れません（警告を出して継続します）。
+
 ### 並列時の既定値（すべて上書き可能）
 
 `-p` を付けたときの既定は次の通りで、明示指定で上書きできます。

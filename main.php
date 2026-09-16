@@ -234,6 +234,8 @@ if(\testman\Args::opt('help')){
 	\testman\Std::println('  --serve-port N    Base port for --serve. worker = base+slot. Default: auto (Conf "serve_port" / TESTMAN_BASE_PORT)');
 	\testman\Std::println('                    "auto" (default) auto-picks a free contiguous block (base+0..base+N); N pins it');
 	\testman\Std::println('  --no-serve        Disable --serve even if configured in testman.settings.php');
+	\testman\Std::println('                    Conf "teardown" (callable) runs once after the run, receiving');
+	\testman\Std::println('                    [workers, interrupted, cwd] to clean up per-worker resources.');
 	\testman\Std::println('  --stub      Dump IDE stubs to stdout');
 	\testman\Std::println('  --install [path]  Install to /usr/local/bin/testman (or specified path)');
 	\testman\Std::println('  --version         Show version');

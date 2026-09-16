@@ -26,6 +26,14 @@ class Runner{
 	private static array $servers = [];
 	private static bool $servers_shutdown_registered = false;
 
+	// 実行に使用した worker slot 数(0 = 逐次実行)。teardown フックへ渡す。
+	private static int $worker_slots = 0;
+
+	// --serve の base サーバ(slot 0)情報。--retry 前の生存確認/復旧に使う。
+	private static int $serve_base_port = 0;
+	private static string $serve_cmd_tpl = '';
+	private static string $serve_cwd = '';
+
 	/**
 	 * 現在実行しているテスト
 	 */
@@ -97,6 +105,7 @@ class Runner{
 		}
 		self::$start = true;
 		self::$interrupted = false;
+		self::$worker_slots = 0;
 		self::$retry_enabled = ($retry > 0);
 
 		// シグナルハンドラを登録
@@ -181,6 +190,7 @@ class Runner{
 
 			$is_parallel = ($parallel !== false && $testcnt > 1 && function_exists('pcntl_fork'));
 			$workers = $is_parallel ? min((($parallel === true) ? self::get_cpu_cores() : max(1, (int)$parallel)), $testcnt) : 0;
+			self::$worker_slots = $workers;
 
 			// --serve: worker 毎 HTTP サーバを testman が起動する。seed / 本実行より前に立て、
 			// teardown は下の finally（＋shutdown/シグナル）で必ず行う。settings(Conf) ロード後に
@@ -231,8 +241,51 @@ class Runner{
 		}finally{
 			// --serve で立てたサーバは必ず落とす（正常終了・例外・中断いずれも）
 			self::stop_servers();
+
+			// サーバ停止後に呼ぶ。worker のファイルが掴まれたままの状態で片付けさせない。
+			self::exec_teardown();
 		}
 		return self::$resultset;
+	}
+
+	/**
+	 * settings(Conf) の 'teardown' フックを実行する。実行の最後に親プロセスで一度だけ呼ぶ
+	 * （正常終了・例外・中断いずれも）。--serve のサーバ停止後、--retry も終わった時点。
+	 *
+	 * worker slot はテスト1件ごとに回収・再利用されるため「この slot の全テストが終わった」
+	 * という単位のイベントは存在しない。代わりに使用した slot 数を渡し、フレームワーク側が
+	 * TESTMAN_WORKER_ID で名前分けした worker 毎の資源(SQLite ファイル等)を
+	 * まとめて片付けられるようにする。
+	 *
+	 * Conf 'teardown' には callable かその配列を指定する。受け取る引数は次の1つ:
+	 *   ['workers'=>int, 'interrupted'=>bool, 'cwd'=>string]
+	 */
+	private static function exec_teardown(): void{
+		$teardown = \testman\Conf::get('teardown');
+
+		if(empty($teardown)){
+			return;
+		}
+		$info = [
+			'workers' => self::$worker_slots,
+			'interrupted' => self::$interrupted,
+			'cwd' => \testman\Finder::cwd(),
+		];
+		// 単体の callable と callable の配列の両方を受け付ける。
+		// [$obj,'method'] 形式は配列だが callable なので単体として扱う。
+		$list = (is_array($teardown) && !is_callable($teardown)) ? $teardown : [$teardown];
+
+		foreach($list as $func){
+			if(!is_callable($func)){
+				continue;
+			}
+			try{
+				call_user_func_array($func,[$info]);
+			}catch(\Throwable $e){
+				// teardown の失敗でテスト結果を壊さない
+				\testman\Std::println_danger('teardown failed: '.$e->getMessage());
+			}
+		}
 	}
 
 	/**
@@ -306,6 +359,14 @@ class Runner{
 		$port_cfg = $serve['port'] ?? 8888;
 		$cwd = $serve['cwd'] ?? getcwd();
 
+		$sig = self::serve_signature($cmd_tpl);
+
+		// 前回の中断で残った孤児サーバ(この router の php -S)を、ポートに関係なくまとめて掃除する。
+		// ポート選定(find_free_base_port)より前に行い、生きた孤児が空きポート判定を歪めるのを防ぐ。
+		// testman は同時実行しない前提のため、sig 一致プロセスを落として「別ポートの孤児」「base の
+		// 誤再利用」「retry 中の接続不能」の温床を根から断つ。
+		self::kill_orphan_servers($sig);
+
 		// slot 0=base, 1..N=worker。worker=0（逐次）のときは base のみ。
 		$slots = ($workers > 0) ? range(0, $workers) : [0];
 		$count = count($slots);
@@ -323,7 +384,10 @@ class Runner{
 			self::$servers_shutdown_registered = true;
 		}
 
-		$sig = self::serve_signature($cmd_tpl);
+		// --retry の base 復旧に使うため serve 情報を保持する
+		self::$serve_base_port = $base_port;
+		self::$serve_cmd_tpl = $cmd_tpl;
+		self::$serve_cwd = $cwd;
 
 		foreach($slots as $slot){
 			$port = $base_port + $slot;
@@ -332,10 +396,13 @@ class Runner{
 			// 雛形一致のみを kill するので他サービス(別ポートの無関係プロセス)は触らない。
 			self::free_serve_port($port, $sig);
 
-			// base は既存が上がっていれば再利用する（auto は必ず新規なので対象外）
-			if($slot === 0 && !$is_auto && self::tcp_open($port)){
-				\testman\Std::println(sprintf('  base server :%d … existing server reused', $port), self::ANSI_CYAN);
-				continue;
+			// 掃除後もポートが塞がっている＝この router 以外の無関係プロセス。黙って再利用/衝突すると
+			// 原因不明の接続不能や別DB参照(worker混線)を招くため、明示エラーで気づけるようにする。
+			if(self::tcp_open($port)){
+				throw new \RuntimeException(sprintf(
+					'testman: port %d is held by another process (not this test server). free it and retry.',
+					$port
+				));
 			}
 
 			$env = getenv(); // 現在の環境を継承（proc_open は $env 指定時は完全置換のため）
@@ -400,6 +467,32 @@ class Runner{
 		// （雛形が escapeshellarg 済みパスを含む場合に ps とマッチしなくなるのを防ぐ）
 		$sig = str_replace(['"', "'"], '', $sig);
 		return trim($sig);
+	}
+
+	/**
+	 * この serve シグネチャ(router パス)に一致する孤児サーバ(前回中断の php -S 等)を、
+	 * ポートに関係なく全て停止する。testman は同時実行しない前提。
+	 * ps/kill が無い環境では何もしない。
+	 */
+	private static function kill_orphan_servers(string $sig): void{
+		if($sig === ''){
+			return;
+		}
+		$out = (string)@shell_exec('ps -ax -o pid=,command= 2>/dev/null');
+		if($out === ''){
+			return;
+		}
+		$self = getmypid();
+		foreach(preg_split('/\R/', $out) as $line){
+			$line = trim($line);
+			if($line === '' || strpos($line, $sig) === false){
+				continue;
+			}
+			$pid = (int)strtok($line, " \t");
+			if($pid > 0 && $pid !== $self){
+				@shell_exec(sprintf('kill %d 2>/dev/null', $pid));
+			}
+		}
 	}
 
 	/**
@@ -532,6 +625,46 @@ class Runner{
 	}
 
 	/**
+	 * --serve の base サーバ(slot 0=TESTMAN_WORKER_ID なし)が生きているか確認し、落ちていれば復旧する。
+	 * --retry の直列再実行が base サーバへ do_post するための前提を保証する。
+	 * --serve 未使用(base_port 未設定)なら何もしない。
+	 */
+	private static function ensure_base_server(): void{
+		if(self::$serve_base_port <= 0 || self::$serve_cmd_tpl === ''){
+			return; // --serve 未使用
+		}
+		$port = self::$serve_base_port;
+		if(self::tcp_open($port)){
+			return; // 生存
+		}
+
+		\testman\Std::println_warning(sprintf('  base server :%d is down before retry — restarting', $port));
+
+		$sig = self::serve_signature(self::$serve_cmd_tpl);
+		self::free_serve_port($port, $sig);
+
+		$env = getenv();
+		$env['TESTMAN_DOCROOT'] = self::$serve_cwd;
+		unset($env['TESTMAN_WORKER_ID']); // base は worker id なし
+
+		$cmd = str_replace('{port}', (string)$port, self::$serve_cmd_tpl);
+		$proc = @proc_open(
+			$cmd,
+			[0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a']],
+			$pipes,
+			self::$serve_cwd,
+			$env
+		);
+		if(is_resource($proc)){
+			self::$servers[] = ['proc' => $proc, 'port' => $port, 'cmd' => $sig];
+			self::wait_tcp($port);
+		}
+		if(!self::tcp_open($port)){
+			throw new \RuntimeException(sprintf('testman: base server :%d could not be restarted for --retry', $port));
+		}
+	}
+
+	/**
 	 * 失敗/例外になったテストを再実行して救済する（--retry N）。
 	 *
 	 * 並列実行では CPU 競合等で重いテストが稀に落ちる（負荷 flaky）。これを親プロセスで
@@ -541,6 +674,11 @@ class Runner{
 	 */
 	private static function retry_failed(int $retry): void{
 		$fixture = \testman\Conf::find_settings_path('fixture.php');
+
+		// --retry は wid=0(メインプロセス)から base サーバ(:base+0)へ do_post する。並列実行中に
+		// base が落ちていると全 retry が「接続不能」で失敗し、フレークが救済できないどころか
+		// 原因が見えにくい大量エラーになる。retry 開始前に base の生存を確認し、必要なら復旧する。
+		self::ensure_base_server();
 
 		// retry 開始時点で落ちていたテスト（＝救済対象）を記録し、後で結果を可視化する
 		$initial_failed = [];
