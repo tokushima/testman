@@ -144,7 +144,7 @@ if(sizeof($debug) > 1 || (isset($debug[0]['file']) && substr($debug[0]['file'], 
 \testman\Args::init();
 
 // 未知のオプションチェック
-$unknown = \testman\Args::unknown_opts(['stub', 'install', 'help', 'list', 'l', 'info', 'i', 'I', 'parallel', 'p', 'retry', 'r', 'seed-workers', 'no-seed-workers', 'serve', 'serve-port', 'no-serve', 'version']);
+$unknown = \testman\Args::unknown_opts(['stub', 'install', 'help', 'list', 'l', 'info', 'i', 'I', 'parallel', 'p', 'retry', 'r', 'fail-fast', 'seed-workers', 'no-seed-workers', 'serve', 'serve-port', 'no-serve', 'version']);
 if(!empty($unknown)){
 	fwrite(STDERR, 'Unknown option: --'.implode(', --', $unknown).PHP_EOL);
 	fwrite(STDERR, 'Run with --help for usage information'.PHP_EOL);
@@ -225,6 +225,7 @@ if(\testman\Args::opt('help')){
 	\testman\Std::println('  --info            Info setup[s]');
 	\testman\Std::println('  -p, --parallel N  Run tests in parallel (N workers, default: CPU cores)');
 	\testman\Std::println('  -r, --retry N     Re-run failed tests up to N times (serial, fixture re-applied)');
+	\testman\Std::println('  --fail-fast       Stop at the first failing/erroring test (disables auto --retry)');
 	\testman\Std::println('  --seed-workers    Seed each worker env by running the fixture per slot (default ON with -p)');
 	\testman\Std::println('  --no-seed-workers Disable per-worker seeding even under -p');
 	\testman\Std::println('  --serve CMD       Bring up per-worker HTTP servers for the run. CMD is a php -S template;');
@@ -266,6 +267,13 @@ if(\testman\Args::opt('help')){
 			$retry = ($retry_opt === true) ? 1 : max(0, (int)$retry_opt);
 		}
 
+		// --fail-fast: 最初の失敗/例外で即停止する。「最初のエラーで止める」思想は
+		// flaky を救済する自動 retry と逆なので、-r 明示が無ければ retry を無効化する。
+		$fail_fast = \testman\Args::has_opt('fail-fast');
+		if($fail_fast && $retry_opt === false){
+			$retry = 0;
+		}
+
 		// 並列前の worker 環境 seed。未指定なら並列時は既定ON（worker DB を fixture で用意）。
 		// per-worker seeding が不要なら --no-seed-workers で明示オフ。fixture が無ければ内部で no-op。
 		if(\testman\Args::has_opt('no-seed-workers')){
@@ -290,7 +298,7 @@ if(\testman\Args::opt('help')){
 			'disabled' => \testman\Args::has_opt('no-serve'),
 		];
 
-		$results = \testman\Runner::start($testdir, $parallel, $retry, $seed_workers, $serve);
+		$results = \testman\Runner::start($testdir, $parallel, $retry, $seed_workers, $serve, $fail_fast);
 
 		// 中断された場合は終了コード130（SIGINT）
 		if(\testman\Runner::is_interrupted()){

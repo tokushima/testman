@@ -22,6 +22,15 @@ class Runner{
 	private static array $vars = [];
 	private static bool $interrupted = false;
 
+	// --fail-fast: 最初の失敗/例外で残りを実行せず停止する。
+	private static bool $fail_fast = false;          // --fail-fast 指定
+	private static bool $fail_fast_triggered = false; // 失敗を検知して停止した
+	private static string $fail_fast_failed_test = ''; // 停止の引き金になったテスト（相対パス）
+	private static string $fail_fast_prev_test = '';   // そのテストの直前に実行したテスト（相対パス, 無ければ ''）
+	private static int $fail_fast_total = 0;           // テスト総数（[n/total] 表示用）
+	private static int $fail_fast_failed_pos = 0;      // 引き金テストが一覧の何番目か（1始まり, 0=不明）
+	private static int $fail_fast_prev_pos = 0;        // 直前テストが一覧の何番目か（1始まり, 0=無し/不明）
+
 	// --serve で testman が起動した HTTP サーバ群 [['proc'=>resource,'pid'=>int,'port'=>int,'cmd'=>string], ..]
 	private static array $servers = [];
 
@@ -98,8 +107,9 @@ class Runner{
 	 * 対象のテスト群を実行する
 	 * @param string $testdir テストディレクトリ
 	 * @param int|bool $parallel 並列数（false=逐次, true=自動, int=指定数）
+	 * @param bool $fail_fast 最初の失敗/例外で残りを実行せず停止する
 	 */
-	public static function start(string $testdir, $parallel = false, int $retry = 0, bool $seed_workers = false, ?array $serve = null): array{
+	public static function start(string $testdir, $parallel = false, int $retry = 0, bool $seed_workers = false, ?array $serve = null, bool $fail_fast = false): array{
 		if(self::$start){
 			return self::$resultset;
 		}
@@ -109,6 +119,13 @@ class Runner{
 		self::$start = true;
 		self::$interrupted = false;
 		self::$worker_slots = 0;
+		self::$fail_fast = $fail_fast;
+		self::$fail_fast_triggered = false;
+		self::$fail_fast_failed_test = '';
+		self::$fail_fast_prev_test = '';
+		self::$fail_fast_total = 0;
+		self::$fail_fast_failed_pos = 0;
+		self::$fail_fast_prev_pos = 0;
 		self::$retry_enabled = ($retry > 0);
 
 		// シグナルハンドラを登録
@@ -173,6 +190,24 @@ class Runner{
 			$test_list = \testman\Finder::get_list($testdir);
 			\testman\Std::bs(strlen($msg));
 
+			// @skip マーカー付きのテストを対象から除外する（その場限りの一時無視）。
+			// 黙って消すと「通った」と誤認するので、除外件数と一覧を明示する。
+			$skipped = [];
+			$test_list = array_values(array_filter($test_list, function($p) use (&$skipped){
+				if(\testman\Finder::is_skipped($p)){
+					$skipped[] = self::short_name($p);
+					return false;
+				}
+				return true;
+			}));
+			if(!empty($skipped)){
+				\testman\Std::println_warning(sprintf('Skipping %d test(s) marked @skip:', count($skipped)));
+				foreach($skipped as $s){
+					\testman\Std::println('  - '.$s, self::ANSI_GRAY);
+				}
+				\testman\Std::println();
+			}
+
 			if(null !== ($f = \testman\Conf::find_settings_path('fixture.php'))){
 				$msg = 'Fixture: '.$f;
 				\testman\Std::println($msg,'36');
@@ -222,6 +257,8 @@ class Runner{
 			// --retry: 失敗/例外になったテストを親プロセスで再実行する。
 			// 並列実行では CPU 競合等で重いテストが稀に落ちる（負荷 flaky）。それを直列(=低競合)で
 			// 再実行して救済する。fixture を都度再適用し、__setup__ 連鎖込みでクリーンに走らせる。
+			// $retry は fail-fast 時 main.php で既定0に落ちる。明示 -r がある場合はここで尊重し、
+			// fail-fast で止めた直後でも失敗分だけを再実行して「確定」させる（fail_fast_triggered は条件に含めない）。
 			if($retry > 0 && !self::$interrupted){
 				self::retry_failed($retry);
 			}
@@ -233,7 +270,23 @@ class Runner{
 			[$success, $fail, $exception] = self::print_results();
 
 			// サマリ表示
-			self::print_summary($success, $fail, $exception, $start_time, $exe_time, $use_memory, self::$interrupted, $testcnt);
+			self::print_summary($success, $fail, $exception, $start_time, $exe_time, $use_memory, self::$interrupted, $testcnt, self::$fail_fast_triggered);
+
+			// --fail-fast 停止時: 引き金になったテストと、その直前に実行したテストのパスを表示する。
+			// （状態の持ち越しや順序依存の切り分けに使う。並列は「直前に完了したテスト」を指す）
+			if(self::$fail_fast_triggered){
+				$failed_pos = (self::$fail_fast_total > 0 && self::$fail_fast_failed_pos > 0)
+					? sprintf('[%d/%d] ', self::$fail_fast_failed_pos, self::$fail_fast_total) : '';
+				\testman\Std::println_warning('Fail-fast stopped at: '.$failed_pos.self::$fail_fast_failed_test);
+				if(self::$fail_fast_prev_test !== ''){
+					$prev_pos = (self::$fail_fast_total > 0 && self::$fail_fast_prev_pos > 0)
+						? sprintf('[%d/%d] ', self::$fail_fast_prev_pos, self::$fail_fast_total) : '';
+					\testman\Std::println('  previous test: '.$prev_pos.self::$fail_fast_prev_test, self::ANSI_GRAY);
+				}else{
+					\testman\Std::println('  previous test: (none — it was the first test run)', self::ANSI_GRAY);
+				}
+			}
+
 			\testman\Std::println();
 
 			// ターミナルのエコーを復元
@@ -648,6 +701,7 @@ class Runner{
 		$testcnt = sizeof($test_list);
 		$cnt = 0;
 		$pass_cnt = $fail_cnt = 0;
+		$prev_test = ''; // 直前に実行したテスト（相対パス）。--fail-fast 停止時に表示する。
 
 		foreach($test_list as $test_path){
 			if(self::$interrupted){
@@ -676,8 +730,23 @@ class Runner{
 					\testman\Std::p("\r\033[2K");
 					\testman\Std::println($fail_msg, self::ANSI_RED);
 				}
+				// --fail-fast: 最初の失敗で残りを実行せず停止する。直前テストと一覧内の位置も記録する。
+				// 逐次は実行順＝一覧順なので $cnt がそのまま「何個目のテストファイルか」になる。
+				if(self::$fail_fast){
+					self::$fail_fast_triggered = true;
+					self::$fail_fast_failed_test = $test_name;
+					self::$fail_fast_prev_test = $prev_test;
+					self::$fail_fast_total = $testcnt;
+					self::$fail_fast_failed_pos = $cnt;
+					self::$fail_fast_prev_pos = ($prev_test !== '') ? $cnt - 1 : 0;
+				}
 			}
 			self::$resultset[$test_name] = $res;
+
+			if(self::$fail_fast_triggered){
+				break;
+			}
+			$prev_test = $test_name; // 次イテレーションのための「直前テスト」（相対パス）
 		}
 
 		\testman\Std::p("\r\033[2K");
@@ -805,6 +874,14 @@ class Runner{
 		$testcnt = count($test_list);
 		$completed = 0;
 		$pass_cnt = $fail_cnt = 0;
+		$last_completed = ''; // 直前に完了したテスト（相対パス）。--fail-fast 停止時に表示する。
+
+		// テスト名 → 一覧内の位置(1始まり)。並列は完了順が不定なので「何個目のテストファイルか」は
+		// 一覧(=discover 順)上の位置で示す。--fail-fast 停止時の [n/total] 表示に使う。
+		$pos_map = [];
+		foreach($test_list as $i => $tp){
+			$pos_map[self::short_name($tp)] = $i + 1;
+		}
 
 		// テストをキューに入れる
 		$queue = $test_list;
@@ -816,12 +893,13 @@ class Runner{
 
 		while(!empty($queue) || !empty($running)){
 			// 中断チェック - 新規ワーカーは起動しない
-			if(self::$interrupted){
+			// --fail-fast で失敗を検知した場合も同様に新規起動を止め、実行中のものは待つ。
+			if(self::$interrupted || self::$fail_fast_triggered){
 				$queue = []; // キューをクリア
 			}
 
 			// ワーカーを起動
-			while(count($running) < $workers && !empty($queue) && !self::$interrupted){
+			while(count($running) < $workers && !empty($queue) && !self::$interrupted && !self::$fail_fast_triggered){
 				$test_path = array_shift($queue);
 				$test_name = self::short_name($test_path);
 				$slot_id = array_shift($available_slots);
@@ -905,6 +983,20 @@ class Runner{
 						$fail_cnt++;
 					}
 
+					// --fail-fast: この job が失敗なら以降の新規起動を止める（実行中は待つ）。
+					// 並列では実行順が不定なため「直前に完了したテスト」を直前テストとして記録する。
+					// 既に別 job で停止済みなら最初の引き金を保持する（上書きしない）。
+					if(self::$fail_fast && ($results[$job['test_name']][0] ?? 1) !== 1){
+						if(!self::$fail_fast_triggered){
+							self::$fail_fast_failed_test = $job['test_name'];
+							self::$fail_fast_prev_test = $last_completed;
+							self::$fail_fast_total = $testcnt;
+							self::$fail_fast_failed_pos = $pos_map[$job['test_name']] ?? 0;
+							self::$fail_fast_prev_pos = ($last_completed !== '') ? ($pos_map[$last_completed] ?? 0) : 0;
+						}
+						self::$fail_fast_triggered = true;
+					}
+
 					// プログレス表示
 					// --retry 時は失敗を「確定 ✗」ではなく「後でリトライ ⟳」（黄）として見せる。
 					$fail_color = self::$retry_enabled ? self::ANSI_YELLOW : self::ANSI_RED;
@@ -927,6 +1019,9 @@ class Runner{
 					// slot を pool に返却して再利用可能にする
 					$available_slots[] = $job['slot_id'];
 					unset($running[$key]);
+
+					// 次に完了する job から見た「直前に完了したテスト」として記録する
+					$last_completed = $job['test_name'];
 				}
 			}
 
@@ -1430,7 +1525,7 @@ class Runner{
 	/**
 	 * サマリ表示
 	 */
-	private static function print_summary(int $success, int $fail, int $exception, float $start_time, float $exe_time, float $use_memory, bool $interrupted = false, int $total_planned = 0): void{
+	private static function print_summary(int $success, int $fail, int $exception, float $start_time, float $exe_time, float $use_memory, bool $interrupted = false, int $total_planned = 0, bool $fail_fast_stopped = false): void{
 		\testman\Std::println(str_repeat('=', self::LINE_WIDTH));
 
 		$total = $success + $fail + $exception;
@@ -1440,6 +1535,13 @@ class Runner{
 			$status_color = self::ANSI_YELLOW;
 			$summary = sprintf(
 				'INTERRUPTED: %d/%d tests run: %d passed, %d failed, %d errors',
+				$total, $total_planned, $success, $fail, $exception
+			);
+		}else if($fail_fast_stopped){
+			// --fail-fast で途中停止。残りは未実行なので total/total_planned を併記する。
+			$status_color = self::ANSI_RED;
+			$summary = sprintf(
+				'FAIL-FAST: stopped after first failure — %d/%d tests run: %d passed, %d failed, %d errors',
 				$total, $total_planned, $success, $fail, $exception
 			);
 		}else{

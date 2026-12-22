@@ -50,6 +50,28 @@ class Finder{
 		return array_keys($test_list);
 	}
 	/**
+	 * テストファイルに一時スキップマーカーがあるか判定する。
+	 *
+	 * コメント(// や # や /* *\/、docコメント)内に `@skip` と書かれていれば true。
+	 * 「その時だけ対象外にしたい」用途向けに、ファイルを消さずマーカー1行で除外できる。
+	 * 文字列中の同名誤検出を避けるため、トークナイザでコメントトークンのみを対象にする。
+	 * `@skipped` のような別語に反応しないよう、直後が単語構成文字でない場合のみマッチする。
+	 */
+	public static function is_skipped(string $path): bool{
+		$src = @file_get_contents($path);
+		// マーカー語が無ければトークナイズしない（発見時の全ファイル走査を軽く保つ）
+		if($src === false || strpos($src, '@skip') === false){
+			return false;
+		}
+		foreach(\PhpToken::tokenize($src) as $t){
+			if(($t->id === T_COMMENT || $t->id === T_DOC_COMMENT) && preg_match('/@skip(?![\w-])/', $t->text)){
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * サマリ一覧
 	 */
 	public static function summary_list(string $testdir, $keyword=null): array{
